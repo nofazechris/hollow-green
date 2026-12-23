@@ -3,7 +3,7 @@
 **Find scheduled GitHub Actions that quietly stopped, or pass without doing anything.**
 
 ```sh
-npx hollow-green
+npx github:nofazechris/hollow-green
 ```
 
 ```
@@ -37,11 +37,11 @@ Each result comes with a link and a way to fix it.
 You need [Node.js](https://nodejs.org) 22 or newer. Sign in once with the [GitHub CLI](https://cli.github.com) (`gh auth login`), or set `GH_TOKEN`.
 
 ```sh
-npx hollow-green                 # all your repositories
-npx hollow-green withastro       # a person or organisation
-npx hollow-green owner/repo      # one repository
-npx hollow-green --json          # for scripts
-npx hollow-green --no-logs       # don't read job logs
+npx github:nofazechris/hollow-green               # all your repositories
+npx github:nofazechris/hollow-green withastro     # a person or organisation
+npx github:nofazechris/hollow-green owner/repo    # one repository
+npx github:nofazechris/hollow-green --json        # for scripts
+npx github:nofazechris/hollow-green --no-logs     # don't read job logs
 ```
 
 Exit codes: `0` no problems, `1` problems found, `2` it could not check everything.
