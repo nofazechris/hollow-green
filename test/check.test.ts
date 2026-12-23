@@ -6,7 +6,7 @@ import { format } from '../src/report.js';
 
 const now = new Date('2026-12-23T12:00:00Z');
 const repo = (over: Partial<Repo> = {}): Repo => ({ full_name: 'me/app', default_branch: 'main', private: false, fork: false, archived: false, pushed_at: '2026-12-20T00:00:00Z', ...over });
-const run = (created_at: string, conclusion = 'success') => ({ id: 7, conclusion, created_at, html_url: 'https://github.com/me/app/actions/runs/7' });
+const run = (created_at: string, conclusion = 'success') => ({ id: 7, run_number: 500, conclusion, created_at, html_url: 'https://github.com/me/app/actions/runs/7' });
 const done = [{ id: 9, name: 'sync', conclusion: 'success', steps: [{ name: 'Set up job', conclusion: 'success' }, { name: 'Sync', conclusion: 'success' }] }];
 
 interface World {
@@ -19,6 +19,12 @@ interface World {
   log?: string | number;
   workflows?: number;
   issue?: string;
+  /** Scheduled runs on record in the time asked about. */
+  got?: number;
+  /** All runs in that time, and the number of the last run before it. */
+  total?: number;
+  before?: number;
+  edited?: string;
 }
 /** A pretend GitHub. A number means "answer with this error". Records every request. */
 function world(w: World, token: string | null = 't') {
@@ -26,6 +32,14 @@ function world(w: World, token: string | null = 't') {
   const give = (v: unknown) => (typeof v === 'number' ? new Response('', { status: v }) : new Response(typeof v === 'string' ? v : JSON.stringify(v)));
   const fake = (async (url: string, init: RequestInit) => {
     calls.push({ method: init.method ?? 'GET', url });
+    if (url.includes('/commits?')) return give([{ commit: { committer: { date: w.edited ?? '2026-01-01T00:00:00Z' } } }]);
+    if (url.includes('created=%3C')) return give({ total_count: 1, workflow_runs: [{ ...run('2026-12-01T00:00:00Z'), run_number: w.before ?? 0 }] });
+    if (url.includes('created=%3E')) {
+      // As GitHub would: fewer runs fit in a shorter time.
+      const from = Date.parse(decodeURIComponent(/created=%3E%3D([^&]+)/.exec(url)![1]!));
+      const got = Math.round(((w.got ?? 9999) * (now.getTime() - from)) / (7 * 86_400_000));
+      return give({ total_count: url.includes('event=schedule') ? got : (w.total ?? 500), workflow_runs: [run('2026-12-23T09:05:00Z')] });
+    }
     if (url.includes('/issues?')) return give(w.issue ? [{ updated_at: w.issue }] : []);
     if (url.includes('/logs')) return give(w.log ?? 'all good');
     if (url.includes('/jobs')) return give({ jobs: w.jobs ?? done });
@@ -151,4 +165,38 @@ test('a clear “no” from GitHub is not repeated', async () => {
   const no = (async () => (calls++, new Response('', { status: 404 }))) as unknown as typeof fetch;
   await assert.rejects(createGitHub('t', no, async () => {}).json('/x'), /not found/);
   assert.equal(calls, 1);
+});
+
+test('counts the runs GitHub skipped', async () => {
+  const report = await check(world({ cron: '*/10 * * * *', got: 34 }).gh, [repo()], { now });
+  assert.deepEqual(report.findings.map((f) => f.kind), ['missing']);
+  assert.match(report.findings[0]!.message, /^In the last 7 days it was due to run 1,008 times\. GitHub ran it 34 times \(3%\)\.$/);
+});
+
+test('a few skipped runs are normal, and rare schedules are not judged', async () => {
+  assert.deepEqual(await kinds({ cron: '0 * * * *', got: 100 }), []); // 168 due
+  assert.deepEqual(await kinds({ got: 5 }), []); // daily, 7 due
+  assert.deepEqual(await kinds({ cron: '0 9 * * 1', got: 0 }), []);
+  assert.deepEqual(await kinds({ cron: '*/5 * * * *', got: 1000 }), []); // GitHub stops counting at 1,000
+});
+
+test('does not blame GitHub for runs due before the schedule was changed', async () => {
+  assert.deepEqual(await kinds({ cron: '*/10 * * * *', got: 34, edited: '2026-12-22T12:00:00Z' }), []);
+  assert.deepEqual(await kinds({ cron: '*/10 * * * *', got: 34, updated: '2026-12-22T12:00:00Z' }), []);
+  assert.deepEqual(await kinds({ runs: [run('2026-12-18T09:00:00Z')], edited: '2026-12-23T07:00:00Z' }), []);
+  const report = await check(world({ cron: '*/10 * * * *', got: 34, edited: '2026-12-20T12:00:00Z' }).gh, [repo()], { now });
+  assert.match(report.findings[0]!.message, /last 3 days it was due to run 432 times\. GitHub ran it 15 times/);
+});
+
+test('says so when deleted runs make counting impossible', async () => {
+  const report = await check(world({ cron: '*/10 * * * *', got: 34, total: 40, before: 100 }).gh, [repo()], { now });
+  assert.deepEqual(report.findings, []);
+  assert.match(report.unchecked[0]!.why, /deleted/);
+});
+
+test('looks at every workflow, however many there are', async () => {
+  const { gh } = world({});
+  const all = Array.from({ length: 130 }, (_, id) => ({ id, name: `w${id}`, path: `.github/workflows/w${id}.yml`, state: 'active', updated_at: '2026-01-01T00:00:00Z' }));
+  const many = { ...gh, json: (async (path: string) => (path.includes('/actions/workflows?') ? { workflows: path.endsWith('&page=1') ? all.slice(0, 100) : all.slice(100) } : gh.json(path))) as typeof gh.json };
+  assert.equal((await check(many, [repo()], { now })).jobs, 130);
 });

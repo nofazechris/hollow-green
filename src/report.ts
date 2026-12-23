@@ -3,6 +3,7 @@ import type { FindingKind, Report } from './check.js';
 const TITLES: Record<FindingKind, string> = {
   stopped: 'STOPPED',
   late: 'NOT RUNNING',
+  missing: 'RUNS MISSING',
   failing: 'FAILING',
   hollow: 'GREEN BUT EMPTY',
   'gave-up': 'GREEN BUT GAVE UP',

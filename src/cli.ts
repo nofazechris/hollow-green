@@ -6,7 +6,7 @@ import { check, findRepos } from './check.js';
 import { createGitHub, GitHubError } from './github.js';
 import { format, printable } from './report.js';
 
-const HELP = `hollow-green: find scheduled GitHub Actions that quietly stopped, or pass without doing anything.
+const HELP = `hollow-green: find scheduled GitHub Actions that quietly stopped, skip runs, or pass without doing anything.
 
 Usage
   hollow-green                 check all your repositories

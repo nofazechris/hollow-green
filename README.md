@@ -1,6 +1,6 @@
 # hollow-green
 
-**Find scheduled GitHub Actions that quietly stopped, or pass without doing anything.**
+**Find scheduled GitHub Actions that quietly stopped, skip runs, or pass without doing anything.**
 
 ```sh
 npx github:nofazechris/hollow-green
@@ -19,12 +19,15 @@ That is a real result, and the reason this exists. The job was meant to update a
 on its schedule and got 288 green ticks. A setting was missing, so every run I opened had printed one line and stopped. Then
 GitHub paused the job because the repository was quiet, and nothing looked wrong then either.
 
+There was one more surprise. Every ten minutes for those 60 days is about 8,660 runs. GitHub did 289 of them, or 3%.
+
 ## What it finds
 
 | | |
 | --- | --- |
 | **STOPPED** | GitHub paused the schedule because the repository was inactive. It does this in public repositories [after 60 days](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows). |
 | **NOT RUNNING** | It is switched on, but has missed at least two runs and a full day. |
+| **RUNS MISSING** | GitHub ran it less than half as often as the schedule asks. It counts the last seven days, or the time since the workflow file last changed. |
 | **FAILING** | The last three scheduled runs failed. |
 | **GREEN BUT EMPTY** | The run passed, but every step that does any work was skipped. |
 | **GREEN BUT GAVE UP** | The run passed, but its log says it skipped the work because a secret or setting was missing. |
@@ -55,7 +58,8 @@ Exit codes: `0` no problems, `1` problems found, `2` it could not check everythi
 ## What it can miss
 
 - It recognises a job giving up only when the log says so in one line, in English, like `API_KEY not set, skipping`. It stays quiet when unsure, so it will miss some.
-- It looks at the latest scheduled run, not the whole history.
+- To see whether a job did its work, it reads the latest scheduled run, not the whole history.
+- It counts missed runs only after two days and six due runs, so it won't judge a new or weekly schedule. Runs that are late still count as runs.
 - GitHub deletes old logs, so a job that stopped long ago may have none left to read.
 - Forks and archived repositories are skipped when you check a whole account.
 

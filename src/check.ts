@@ -3,7 +3,7 @@ import { GitHubError, type GitHub } from './github.js';
 import { findSkipNote } from './log.js';
 import { findSchedules } from './workflow.js';
 
-export type FindingKind = 'stopped' | 'late' | 'failing' | 'hollow' | 'gave-up' | 'may-pause';
+export type FindingKind = 'stopped' | 'late' | 'missing' | 'failing' | 'hollow' | 'gave-up' | 'may-pause';
 
 export interface Finding {
   kind: FindingKind;
@@ -46,6 +46,7 @@ interface Workflow {
 }
 interface Run {
   id: number;
+  run_number: number;
   conclusion: string | null;
   created_at: string;
   html_url: string;
@@ -66,6 +67,12 @@ export interface Options {
 const DAY = 86_400_000;
 const PAUSE_AFTER_DAYS = 60;
 const WARN_FROM_DAYS = 45;
+/** Missed runs are counted over the last week, and only once there is enough of it to be fair. */
+const COUNT_DAYS = 7;
+const COUNT_FROM_DAYS = 2;
+const COUNT_FROM_FIRES = 6;
+/** GitHub stops counting search results here. */
+const COUNT_LIMIT = 1000;
 const FAILED = new Set(['failure', 'timed_out', 'startup_failure']);
 /** Steps GitHub adds itself, and ones that only prepare the machine. On their own they achieve nothing. */
 const PREPARATION = /^(?:Set up job|Complete job|Set up runner|Initialize containers|Stop containers|Pre |Post |(?:Run )?actions\/(?:checkout|setup-|cache))/;
@@ -92,10 +99,11 @@ async function each<T>(items: T[], work: (item: T) => Promise<void>, atOnce = 12
   );
 }
 
-async function pages<T>(gh: GitHub, path: string): Promise<T[]> {
+async function pages<T>(gh: GitHub, path: string, key?: string): Promise<T[]> {
   const all: T[] = [];
   for (let page = 1; ; page++) {
-    const batch = await gh.json<T[]>(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+    const body = await gh.json<T[] | Record<string, T[]>>(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+    const batch = Array.isArray(body) ? body : body[key!]!;
     all.push(...batch);
     if (batch.length < 100) return all;
   }
@@ -132,7 +140,7 @@ export async function check(gh: GitHub, repos: Repo[], options: Options = {}): P
   await each(repos, async (repo) => {
     let workflows: Workflow[];
     try {
-      ({ workflows } = await gh.json<{ workflows: Workflow[] }>(`/repos/${repo.full_name}/actions/workflows?per_page=100`));
+      workflows = await pages<Workflow>(gh, `/repos/${repo.full_name}/actions/workflows`, 'workflows');
     } catch (e) {
       report.unchecked.push({ where: repo.full_name, why: reason(e) });
       report.missedRepos++;
@@ -151,7 +159,7 @@ export async function check(gh: GitHub, repos: Repo[], options: Options = {}): P
     }
   });
 
-  const order: FindingKind[] = ['stopped', 'failing', 'late', 'hollow', 'gave-up', 'may-pause'];
+  const order: FindingKind[] = ['stopped', 'failing', 'late', 'missing', 'hollow', 'gave-up', 'may-pause'];
   report.findings.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.repo.localeCompare(b.repo) || a.workflow.localeCompare(b.workflow));
   return report;
 
@@ -184,11 +192,14 @@ export async function check(gh: GitHub, repos: Repo[], options: Options = {}): P
       if (crons.some((c) => c === null)) report.unchecked.push({ where: `${repo.full_name} › ${w.name}`, why: 'could not read its cron line, so lateness was not checked' });
       // Changing or re-enabling a workflow restarts the clock. GitHub often delays runs and schedules may name a time zone, so
       // it takes two missed runs, and a full day, before this counts as late.
-      const from = new Date(Math.max(last ? Date.parse(last.created_at) : 0, Date.parse(w.updated_at)));
       const known = crons.filter((c): c is Cron => c !== null);
-      if (countFires(known, from, new Date(now.getTime() - DAY), 2) >= 2) {
+      const isLate = (since: number) => countFires(known, new Date(Math.max(last ? Date.parse(last.created_at) : 0, since)), new Date(now.getTime() - DAY), 2) >= 2;
+      const touched = Date.parse(w.updated_at);
+      if (isLate(touched) && isLate(Math.max(touched, await lastEdit(repo, w)))) {
         const seen = last ? `The last scheduled run was ${ago(now, last.created_at)}` : 'It has never run on its schedule';
         add('late', `${seen}, but it is set to “${schedules.join('”, “')}”.`, 'Open the workflow and check that Actions is allowed and the cron line is what you meant.');
+      } else if (last && known.length === crons.length) {
+        await countMissing(repo, w, known, touched, add);
       }
       // GitHub doesn't say exactly what counts as activity. Quiet for longer than the limit and still running means that
       // something we can't see counted, so there is nothing useful to predict.
@@ -209,6 +220,44 @@ export async function check(gh: GitHub, repos: Repo[], options: Options = {}): P
       add('failing', 'The last 3 scheduled runs all failed.', 'Open the latest run to see why.', last!.html_url);
     }
     if (last?.conclusion === 'success') await lookInside(repo, w, runs, add);
+  }
+
+  /** When the workflow file last changed. GitHub's own `updated_at` does not move when only the cron line is edited. */
+  async function lastEdit(repo: Repo, w: Workflow): Promise<number> {
+    const [commit] = await gh.json<{ commit: { committer: { date: string } } }[]>(`/repos/${repo.full_name}/commits?path=${encodeURIComponent(w.path)}&sha=${encodeURIComponent(repo.default_branch)}&per_page=1`);
+    return commit ? Date.parse(commit.commit.committer.date) : 0;
+  }
+
+  /** GitHub drops scheduled runs when it is busy and says nothing. Compare what the schedule asked for with what it got. */
+  async function countMissing(repo: Repo, w: Workflow, crons: Cron[], touched: number, add: (kind: FindingKind, message: string, fix: string) => void): Promise<void> {
+    const list = (filter: string) => gh.json<{ total_count: number; workflow_runs: Run[] }>(`/repos/${repo.full_name}/actions/workflows/${w.id}/runs?${filter}&per_page=1`);
+    const at = (ms: number) => encodeURIComponent(new Date(ms).toISOString().slice(0, 19) + 'Z');
+    const compare = async (from: number) => {
+      const asked = countFires(crons, new Date(from), now);
+      if (now.getTime() - from < COUNT_FROM_DAYS * DAY || asked < COUNT_FROM_FIRES) return null;
+      const got = (await list(`event=schedule&created=%3E%3D${at(from)}`)).total_count;
+      return got < COUNT_LIMIT && got < asked / 2 ? { asked, got } : null;
+    };
+    const week = Math.max(now.getTime() - COUNT_DAYS * DAY, touched);
+    if (!(await compare(week))) return;
+    const from = Math.max(week, await lastEdit(repo, w));
+    const result = await compare(from);
+    if (!result) return;
+
+    // Some projects delete old runs. Runs are numbered one by one, so a gap in the numbers gives that away.
+    const [inside, before] = await Promise.all([list(`created=%3E%3D${at(from)}`), list(`created=%3C${at(from)}`)]);
+    const numbered = (inside.workflow_runs[0]?.run_number ?? 0) - (before.workflow_runs[0]?.run_number ?? 0);
+    if (numbered > inside.total_count) {
+      report.unchecked.push({ where: `${repo.full_name} › ${w.name}`, why: 'some of its runs were deleted, so missed runs could not be counted' });
+      return;
+    }
+    const { asked, got } = result;
+    const share = Math.round((100 * got) / asked);
+    add(
+      'missing',
+      `In the last ${plural(Math.round((now.getTime() - from) / DAY), 'day')} it was due to run ${asked.toLocaleString('en')} times. GitHub ran it ${got === 1 ? 'once' : `${got.toLocaleString('en')} times`} (${share < 1 ? 'under 1' : share}%).`,
+      'GitHub delays and drops scheduled runs when it is busy. If the timing matters, add `workflow_dispatch` and start it from an outside scheduler.',
+    );
   }
 
   /** The latest sign of life: a push, an issue or pull request, or a change to the workflow itself. */
