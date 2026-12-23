@@ -1,0 +1,19 @@
+{
+  "name": "hollow-green",
+  "version": "0.1.0",
+  "description": "Find scheduled GitHub Actions that quietly stopped, or pass without doing anything.",
+  "keywords": ["github-actions", "cron", "scheduled-workflow", "monitoring", "ci", "cli"],
+  "license": "MIT",
+  "author": "nofazechris",
+  "repository": { "type": "git", "url": "git+https://github.com/nofazechris/hollow-green.git" },
+  "type": "module",
+  "bin": { "hollow-green": "dist/src/cli.js" },
+  "files": ["dist/src"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc && node --test \"dist/test/*.test.js\"",
+    "prepare": "tsc"
+  },
+  "devDependencies": { "@types/node": "^24.13.4", "typescript": "^5.9.0" }
+}
